@@ -3,7 +3,7 @@
 | Component | Copyright | Licence | Source |
 |---|---|---|---|
 | MAME's Studio II, CDP1802 and CDP1861 (transposed) | Curt Coder | BSD-3-Clause, below | https://github.com/mamedev/mame |
-| The NE555 beeper, from the RCA Studio II core for MiSTer | Elle Ball | GPL-2.0-or-later | https://github.com/MiSTer-devel |
+| The NE555 beeper, from the RCA Studio II core for MiSTer | Elle Ball | GPL-2.0-or-later | https://github.com/MiSTer-devel/StudioII_MiSTer |
 | FujiNet firmware | the FujiNet project's contributors | GPL-3.0 | https://github.com/FujiNetWIFI/fujinet-firmware |
 | Mbed TLS | the Mbed TLS contributors | Apache-2.0 or GPL-2.0-or-later | https://github.com/Mbed-TLS/mbedtls |
 | libssh (in the firmware) | the libssh authors | LGPL-2.1 | https://www.libssh.org/ |
