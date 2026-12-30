@@ -1,0 +1,15 @@
+repository: https://github.com/FujiNetWIFI/fujinet-go-studio2
+description: FujiNet Go Studio II is an RCA Studio II for Android phones, tablets and TVs with a FujiNet built in. Browse network hosts from the console, boot cartridges over the network, and play others online, just as with real FujiNet hardware. Both of the console's keypads are on the screen, where a thumb slides from key to key, or turn into a stick with two buttons; gamepads, TV remotes and keyboards work too, for two players. The console's public domain BIOS is built in. No games are included; open your own cartridge files or boot them from a FujiNet host.
+summary: An RCA Studio II with a built-in FujiNet, for phones, tablets and TVs
+tags:
+    - retrocomputing
+    - rca-studio-ii
+    - emulation
+    - emulator
+    - fujinet
+    - games
+    - retrogaming
+    - gaming
+license: GPL-3.0
+metadata_sources:
+    - github

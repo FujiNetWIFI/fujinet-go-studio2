@@ -1,0 +1,64 @@
+diff --git a/core/studio2/host.c b/core/studio2/host.c
+--- a/core/studio2/host.c
++++ b/core/studio2/host.c
+@@ -59,6 +59,13 @@ static atomic_bool s_clear;
+ static atomic_int s_clear_pulse;        /* frames left of a clicked CLEAR */
+ static atomic_bool s_needs_bios;
+ 
++static studio2_host_platform_t s_platform;
++
++void studio2_host_set_platform(const studio2_host_platform_t *platform)
++{
++    s_platform = *platform;
++}
++
+ /* ---- the run lock -----------------------------------------------------------
+  * The machine thread holds it while it runs a frame and lets go of it between
+  * frames (and while the debugger has the machine parked). Every other thread
+@@ -649,10 +656,24 @@ static void *machine_thread(void *arg)
+         if (atomic_load(&s_cap_users) > 0)
+             capture_frame(&s_machine);
+         frame_publish(s_machine.fb);
+-        audio_publish(s_machine.out, s_machine.out_frames);
++        if (s_platform.audio)
++            s_platform.audio(s_machine.out, s_machine.out_frames);
++        else
++            audio_publish(s_machine.out, s_machine.out_frames);
+         s_machine.out_frames = 0;
+         atomic_store(&s_needs_bios, s_machine.stub_parked);
+         atomic_fetch_add(&s_frames, 1);
++        if (s_platform.pace)
++        {
++            /* the same frame boundary, but the inputs are taken after the
++             * wait: a frame less of lag */
++            pthread_mutex_unlock(&s_run_lock);
++            s_platform.pace(frame_ns);
++            run_lock_take();
++            inputs_take(&s_machine);
++            studio2_machine_latch_inputs(&s_machine);
++            continue;
++        }
+         /* MAME's input ports update at the frame boundary */
+         inputs_take(&s_machine);
+         studio2_machine_latch_inputs(&s_machine);
+diff --git a/core/studio2/host.h b/core/studio2/host.h
+--- a/core/studio2/host.h
++++ b/core/studio2/host.h
+@@ -53,6 +53,17 @@ void studio2_host_stop(void);
+ bool studio2_host_is_running(void);
+ const char *studio2_host_last_error(void);
+ 
++/* What the app does instead of the ring and the clock here. `audio` takes each
++ * frame's samples (interleaved stereo at 48 kHz) and `pace` waits until the
++ * next frame is due (a frame lasts frame_ns); both are called on the machine's
++ * thread at the end of a frame's work, `pace` with the run lock let go. NULL is
++ * the host's own. Set before studio2_host_start. */
++typedef struct {
++    void (*audio)(const float *frames, int count);
++    void (*pace)(long frame_ns);
++} studio2_host_platform_t;
++void studio2_host_set_platform(const studio2_host_platform_t *platform);
++
+ /* The Clear key, pressed for a few frames and released (the menus' and the
+  * keypad window's CLEAR when it is clicked rather than held). */
+ void studio2_host_clear_pulse(void);

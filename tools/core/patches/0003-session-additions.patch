@@ -1,0 +1,145 @@
+diff --git a/core/include/studio2session.h b/core/include/studio2session.h
+--- a/core/include/studio2session.h
++++ b/core/include/studio2session.h
+@@ -152,6 +152,21 @@ int  studio2session_reset_to_config(studio2session *s);
+ /* Eject: the same as Reset to CONFIG (there is no "no cartridge" state
+  * worth having on a FujiNet cartridge). */
+ int  studio2session_eject(studio2session *s);
++
++/* The app's own calls; none takes the machine's lock. The running image's
++ * CRC-32, 0 for CONFIG; whether it is CONFIG (0), a game (1) or a FujiNet app
++ * (2); whether the cartridge is connected to a FujiNet; the exact frame rate,
++ * 0 while stopped; and the replies the console waited for since the last call,
++ * with how many of them it saw only in a later frame. */
++uint32_t studio2session_cart_crc(const studio2session *s);
++int      studio2session_cart_kind(const studio2session *s);
++int      studio2session_fujinet_link(const studio2session *s);
++double   studio2session_frame_hz(const studio2session *s);
++void     studio2session_cart_timing(const studio2session *s, unsigned *served, unsigned *late);
++/* The in-process FujiNet ended by itself, as its web page's Restart does; and
++ * its start again, under the running console. 0, or -1. */
++int      studio2session_fujinet_ended(const studio2session *s);
++int      studio2session_fujinet_restart(studio2session *s);
+ /* 1 when the stand-in met a game it cannot run: no BIOS is imported and
+  * CONFIG booted a game from the network. The frontends then say "Import
+  * BIOS". Cleared by the next power cycle. */
+@@ -233,6 +248,8 @@ typedef enum {
+ void studio2session_pointer_press(studio2session *s, int target, int down);
+ /* The same as studio2session_pointer_press (kept for older callers). */
+ void studio2session_press(studio2session *s, int target, int down);
++/* All that the pointer holds of a keypad at once: bit n is key n. */
++void studio2session_pointer_set(studio2session *s, int port, unsigned mask);
+ void studio2session_sysaction(studio2session *s, int sysact);
+ /* Let go of everything the pointer holds (mouse up, focus lost, Map armed,
+  * window hidden). The keyboard's and the pads' holds are untouched. */
+@@ -376,6 +393,12 @@ const char *studio2_pad_button_name(int button);
+ /* The target a keysym / pad button drives, or -1. */
+ int studio2session_target_for_key(studio2session *s, uint32_t keysym);
+ int studio2session_target_for_button(studio2session *s, int port, int button);
++/* The old games fire with 0, FujiNet's own with 5. With the setting
++ * "swap_fire" (on by default) a pad's South and East change places while a
++ * FujiNet app runs, unless the user gave either another job. These two are the
++ * tables above as a pad has them now. */
++int studio2session_pad_target(studio2session *s, int port, int button);
++int studio2session_pad_button(studio2session *s, int target);
+ 
+ /* Map mode: after begin(), the next gamepad button pressed on any pad is
+  * reported by poll() (returns 1 and the button). cancel() disarms. */
+diff --git a/core/src/gamepad_sdl.c b/core/src/gamepad_sdl.c
+--- a/core/src/gamepad_sdl.c
++++ b/core/src/gamepad_sdl.c
+@@ -350,7 +350,7 @@ static void dispatch_button(gamepad_state *g, SDL_JoystickID which, int b, int d
+         owner = slot->owner;
+         if (down) {
+             if (port >= 0) {
+-                target = studio2session_target_for_button(g->session, port, b);
++                target = studio2session_pad_target(g->session, port, b);
+                 if (target >= 0 && target < STUDIO2_TARGET_SYSACT(0))
+                     slot->btn_target[b] = (int16_t)(target + 1);
+             }
+diff --git a/core/src/input.c b/core/src/input.c
+--- a/core/src/input.c
++++ b/core/src/input.c
+@@ -106,6 +106,22 @@ void studio2session_pointer_press(studio2session *s, int target, int down)
+     input_source(s, target, STUDIO2_SRC_POINTER, down != 0);
+ }
+ 
++void studio2session_pointer_set(studio2session *s, int port, unsigned mask)
++{
++    int act;
++
++    if (!s || port < 0 || port > 1)
++        return;
++    pthread_mutex_lock(&s->input_mtx);
++    for (act = 0; act < STUDIO2_ACT_PER_PORT; act++)
++        if (s->running && ((mask >> act) & 1u))
++            s->pad_src[port][act] |= STUDIO2_SRC_POINTER;
++        else
++            s->pad_src[port][act] &= ~STUDIO2_SRC_POINTER;
++    push_locked(s);
++    pthread_mutex_unlock(&s->input_mtx);
++}
++
+ void studio2session_press(studio2session *s, int target, int down)
+ {
+     studio2session_pointer_press(s, target, down);
+diff --git a/core/src/session.c b/core/src/session.c
+--- a/core/src/session.c
++++ b/core/src/session.c
+@@ -692,6 +692,56 @@ int studio2session_cart_link_up(studio2session *s)
+     return st.link_up ? 1 : 0;
+ }
+ 
++int studio2session_fujinet_link(const studio2session *s)
++{
++    return s->running && studio2_cart_link();
++}
++
++uint32_t studio2session_cart_crc(const studio2session *s)
++{
++    return s->running ? studio2_cart_crc() : 0;
++}
++
++static int fire_swapped(studio2session *s, int port)
++{
++    return studio2session_cart_kind(s) == STUDIO2_CART_APP && studio2session_get_int(s, "swap_fire", 1) &&
++           studio2session_target_for_button(s, port, STUDIO2_PAD_BTN_SOUTH) == STUDIO2_TARGET_PORT(port, STUDIO2_ACT_0) &&
++           studio2session_target_for_button(s, port, STUDIO2_PAD_BTN_EAST) == STUDIO2_TARGET_PORT(port, STUDIO2_ACT_5);
++}
++
++int studio2session_pad_target(studio2session *s, int port, int button)
++{
++    if ((button == STUDIO2_PAD_BTN_SOUTH || button == STUDIO2_PAD_BTN_EAST) && fire_swapped(s, port))
++        button = button == STUDIO2_PAD_BTN_SOUTH ? STUDIO2_PAD_BTN_EAST : STUDIO2_PAD_BTN_SOUTH;
++    return studio2session_target_for_button(s, port, button);
++}
++
++int studio2session_pad_button(studio2session *s, int target)
++{
++    const int button = studio2session_binding_get(s, target).button;
++
++    if ((button == STUDIO2_PAD_BTN_SOUTH || button == STUDIO2_PAD_BTN_EAST) &&
++        target < 2 * STUDIO2_ACT_PER_PORT && fire_swapped(s, target / STUDIO2_ACT_PER_PORT))
++        return button == STUDIO2_PAD_BTN_SOUTH ? STUDIO2_PAD_BTN_EAST : STUDIO2_PAD_BTN_SOUTH;
++    return button;
++}
++
++int studio2session_cart_kind(const studio2session *s)
++{
++    return s->running ? studio2_cart_kind() : STUDIO2_CART_CONFIG;
++}
++
++void studio2session_cart_timing(const studio2session *s, unsigned *served, unsigned *late)
++{
++    (void)s;
++    studio2_cart_timing(served, late);
++}
++
++double studio2session_frame_hz(const studio2session *s)
++{
++    return s->running ? studio2_host_frame_rate() : 0.0;
++}
++
+ int studio2session_cart_status(studio2session *s, char *dst, int dstsz)
+ {
+     studio2_cart_status_t st;

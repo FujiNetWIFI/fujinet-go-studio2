@@ -1,0 +1,44 @@
+diff --git a/core/src/fujinet_runtime.c b/core/src/fujinet_runtime.c
+--- a/core/src/fujinet_runtime.c
++++ b/core/src/fujinet_runtime.c
+@@ -49,6 +49,7 @@ static start_runtime_fn g_start;
+ static stop_runtime_fn g_stop;
+ static last_error_fn g_last_error;
+ static copy_log_fn g_copy_log;
++static int (*g_is_running)(void);
+ 
+ static int load_library_locked(struct studio2session *s)
+ {
+@@ -61,10 +62,11 @@ static int load_library_locked(struct studio2session *s)
+                           studio2_dynlib_error(errbuf, sizeof errbuf));
+         return -1;
+     }
+-    g_start = (start_runtime_fn)studio2_dynlib_sym(g_handle, "fujinet_desktop_start_runtime");
+-    g_stop = (stop_runtime_fn)studio2_dynlib_sym(g_handle, "fujinet_desktop_stop_runtime");
+-    g_last_error = (last_error_fn)studio2_dynlib_sym(g_handle, "fujinet_desktop_last_error_message");
+-    g_copy_log = (copy_log_fn)studio2_dynlib_sym(g_handle, "fujinet_desktop_copy_recent_log");
++    g_start = (start_runtime_fn)studio2_dynlib_sym(g_handle, "fujinet_android_start_runtime");
++    g_stop = (stop_runtime_fn)studio2_dynlib_sym(g_handle, "fujinet_android_stop_runtime");
++    g_last_error = (last_error_fn)studio2_dynlib_sym(g_handle, "fujinet_android_last_error_message");
++    g_copy_log = (copy_log_fn)studio2_dynlib_sym(g_handle, "fujinet_android_copy_recent_log");
++    g_is_running = (int (*)(void))studio2_dynlib_sym(g_handle, "fujinet_android_is_running");
+ 
+     if (!g_start || !g_stop || !g_last_error) {
+         session_set_error(s, "%s is missing the desktop runtime contract",
+@@ -164,3 +166,16 @@ int studio2session_fujinet_copy_log(studio2session *s, char *dst, int max)
+     pthread_mutex_unlock(&g_mtx);
+     return fn ? fn(dst, max) : 0;
+ }
++
++int studio2session_fujinet_ended(const studio2session *s)
++{
++    return s->fujinet_running && g_is_running && !g_is_running();
++}
++
++int studio2session_fujinet_restart(studio2session *s)
++{
++    if (s->fujinet_external)
++        return -1;
++    fujinet_stop(s);
++    return fujinet_start(s) == 0 && fujinet_wait_for_boip(s, 5000) == 0 ? 0 : -1;
++}

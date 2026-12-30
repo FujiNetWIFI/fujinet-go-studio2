@@ -1,0 +1,467 @@
+diff --git a/core/studio2/fujinet_cart.c b/core/studio2/fujinet_cart.c
+--- a/core/studio2/fujinet_cart.c
++++ b/core/studio2/fujinet_cart.c
+@@ -101,8 +101,27 @@ struct studio2_cart {
+     pthread_mutex_t textlock;           /* the text engine: drawing against a
+                                          * compose from the CPU thread */
+     atomic_bool busy;
++
++    /* The console runs a frame's work in a burst far shorter than the frame,
++     * so a reply or a drawing that a real cartridge would have inside the
++     * frame comes after it. A poll for a reply, and the start of the picture,
++     * wait here, in real time that costs the console none: `patience` is what
++     * this request and this frame still have of it. */
++    bool want_link;
++    atomic_uint mail, draw;              /* events queued or being served; set under qlock */
++    atomic_bool stalled;                 /* the drawing left waits behind a transaction */
++    pthread_cond_t idlecv;               /* on CLOCK_MONOTONIC, with qlock */
++    int64_t patience, frame_patience;    /* ns; the machine's thread */
++    unsigned frame, began;               /* frames, and the one this request began in */
+ };
+ 
++/* The most a poll waits for the worker, per request, in microseconds. */
++atomic_int studio2_cart_patience_us = 4000;
++
++static atomic_uint s_served, s_late, s_crc;
++static atomic_int s_kind;
++static uint32_t s_config_crc;
++
+ /* fujimail's port is C function pointers with no context argument; one
+  * slot, one cart, as on the hardware. */
+ static studio2_cart_t *s_cart = NULL;
+@@ -127,12 +146,23 @@ static uint64_t now_ms(void)
+     return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+ }
+ 
++static int64_t now_ns(void)
++{
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
++}
++
+ /*-------------------------------------------------
+     C port callbacks
+ -------------------------------------------------*/
+ 
+ static void c_poke(unsigned offset, uint8_t value) { poke(s_cart, offset, value); }
+-static bool c_link_up(void) { return fujitcp_active(); }
++static bool c_link_up(void)
++{
++    fujitcp_drop_if_gone();
++    return fujitcp_active();
++}
+ 
+ static void publish_link(studio2_cart_t *c)
+ {
+@@ -158,6 +188,7 @@ static fb_status_t c_transact(uint8_t device, uint8_t command,
+     if (st == FB_ENOLINK)
+         fujitcp_close();   /* the next transaction reconnects */
+     atomic_store(&c->busy, false);
++    atomic_store(&c->stalled, false);
+     return st;
+ }
+ 
+@@ -183,6 +214,7 @@ static void c_wait_link(uint32_t ms)
+         if (!c->worker_running)
+             sleep_ms(250);
+     }
++    atomic_store(&c->stalled, false);
+     publish_link(c);
+ }
+ 
+@@ -377,11 +409,34 @@ static unsigned queue_depth(studio2_cart_t *c)
+     return (c->qhead + QUEUE_SIZE - c->qtail) % QUEUE_SIZE;
+ }
+ 
++static bool is_mail(uint16_t a)
++{
++    return a < FN_TEXT_BASE || a == EV_SWAPPED;
++}
++
++/* An event is done: whoever waits for the last of its kind may go on. */
++static void event_done(studio2_cart_t *c, uint16_t a)
++{
++    pthread_mutex_lock(&c->qlock);
++    if (atomic_fetch_sub(is_mail(a) ? &c->mail : &c->draw, 1) == 1)
++        pthread_cond_signal(&c->idlecv);
++    pthread_mutex_unlock(&c->qlock);
++}
++
+ static void *worker_main(void *arg)
+ {
+     studio2_cart_t *c = arg;
+ 
+     t_on_worker = true;
++    /* The link comes up here: an address nobody answers at must not hold up
++     * the console. */
++    if (c->want_link)
++    {
++        if (fujitcp_init(c->have_boip ? c->boip : NULL) == 0)
++            c_poke(FN_R_STATUS, FN_R_STATUS_LINK);
++        atomic_store(&c->stalled, false);
++        publish_link(c);
++    }
+     for (;;)
+     {
+         uint16_t a;
+@@ -415,11 +470,15 @@ static void *worker_main(void *arg)
+         }
+         a = c->queue[c->qtail];
+         c->qtail = (c->qtail + 1) % QUEUE_SIZE;
++        const bool last = queue_depth(c) == 0;
+         pthread_mutex_unlock(&c->qlock);
+ 
+         service(c, a);
+-        compose(c);
+-        publish_link(c);
++        if (last)
++            compose(c);
++        if (is_mail(a))
++            publish_link(c);
++        event_done(c, a);
+     }
+     return NULL;
+ }
+@@ -442,8 +501,10 @@ static void c_idle(void)
+             break;
+         }
+         a = c->queue[c->qtail];
+-        if (a < FN_TEXT_BASE || a == EV_SWAPPED)
++        if (is_mail(a))
+         {
++            atomic_store(&c->stalled, true);
++            pthread_cond_signal(&c->idlecv);
+             pthread_mutex_unlock(&c->qlock);
+             break;
+         }
+@@ -452,14 +513,76 @@ static void c_idle(void)
+         pthread_mutex_lock(&c->textlock);
+         s2_text_event(&c->text, a);
+         pthread_mutex_unlock(&c->textlock);
++        event_done(c, a);
+     }
+     compose(c);
+ }
+ 
++/* Until the last of the replies, or of the drawing, is done; or patience is. */
++static void wait_worker(studio2_cart_t *c, bool drawing)
++{
++    int64_t *mine = drawing ? &c->frame_patience : &c->patience;
++    const int64_t begin = now_ns();
++    const int64_t end = begin + (*mine < c->frame_patience ? *mine : c->frame_patience);
++    const struct timespec until = { (time_t)(end / 1000000000), (long)(end % 1000000000) };
++    int64_t took;
++
++    pthread_mutex_lock(&c->qlock);
++    while (drawing ? atomic_load(&c->draw) && !atomic_load(&c->stalled) : atomic_load(&c->mail) != 0)
++        if (pthread_cond_timedwait(&c->idlecv, &c->qlock, &until) != 0)
++            break;
++    pthread_mutex_unlock(&c->qlock);
++    took = now_ns() - begin;
++    c->patience -= drawing ? 0 : took;
++    c->frame_patience -= took;
++}
++
++/* The console looks whether its reply is in. */
++static void poll_worker(studio2_cart_t *c)
++{
++    if (atomic_load(&c->mail) && c->patience > 0 && c->frame_patience > 0)
++        wait_worker(c, false);
++    if (c->began && !atomic_load(&c->mail))
++    {
++        atomic_fetch_add(&s_served, 1);
++        if (c->began != c->frame)
++            atomic_fetch_add(&s_late, 1);
++        c->began = 0;
++    }
++}
++
++bool studio2_cart_link(void)
++{
++    return fujitcp_active();
++}
++
++uint32_t studio2_cart_crc(void)
++{
++    return atomic_load(&s_crc);
++}
++
++int studio2_cart_kind(void)
++{
++    return atomic_load(&s_kind);
++}
++
++void studio2_cart_timing(unsigned *served, unsigned *late)
++{
++    *served = atomic_exchange(&s_served, 0);
++    *late = atomic_exchange(&s_late, 0);
++}
++
+ static void worker_start(studio2_cart_t *c)
+ {
++    fujitcp_ready();
+     atomic_store(&c->stop, false);
+     c->qhead = c->qtail = 0;
++    atomic_store(&c->mail, 0);
++    atomic_store(&c->draw, 0);
++    atomic_store(&c->stalled, false);
++    c->patience = c->frame_patience = 0;
++    c->frame = 1;
++    c->began = 0;
+     c->worker_running = false;
+     if (!c->async)
+         return;
+@@ -511,6 +634,13 @@ static void hotspot(studio2_cart_t *c, uint16_t a)
+     {
+         c->queue[c->qhead] = a;
+         c->qhead = next;
++        if (!is_mail(a))
++            atomic_fetch_add(&c->draw, 1);
++        else if (atomic_fetch_add(&c->mail, 1) == 0)
++        {
++            c->patience = (int64_t)atomic_load(&studio2_cart_patience_us) * 1000;
++            c->began = c->frame;
++        }
+     }
+     pthread_cond_signal(&c->qcv);
+     pthread_mutex_unlock(&c->qlock);
+@@ -527,6 +657,9 @@ int studio2_cart_read(studio2_cart_t *c, uint16_t a, uint32_t t, uint8_t *data)
+ 
+     if (!c->powered)
+         return 0;
++    if (c->worker_running && c->view->mailbox &&
++        (a == FN_ARENA_BASE + FN_R_ACKSEQ || a == FN_ARENA_BASE + FN_R_COPYDONE))
++        poll_worker(c);
+     drain_pokes(c);
+ 
+     /* just before the frame that shows it: serviced inline, always; with
+@@ -536,8 +669,14 @@ int studio2_cart_read(studio2_cart_t *c, uint16_t a, uint32_t t, uint8_t *data)
+     {
+         if (!c->worker_running)
+             compose(c);
+-        else if (pthread_mutex_trylock(&c->textlock) == 0)
++        else if (c->frame_patience > 0 || pthread_mutex_trylock(&c->textlock) == 0)
+         {
++            if (c->frame_patience > 0)
++            {
++                if (atomic_load(&c->draw))
++                    wait_worker(c, true);
++                pthread_mutex_lock(&c->textlock);
++            }
+             (void)s2_text_compose(&c->text);
+             pthread_mutex_unlock(&c->textlock);
+         }
+@@ -617,8 +756,17 @@ int studio2_cart_poke(studio2_cart_t *c, uint16_t a, uint8_t d)
+ 
+ void studio2_cart_frame(studio2_cart_t *c)
+ {
+-    if (c && c->powered)
+-        drain_pokes(c);
++    if (!c || !c->powered)
++        return;
++    drain_pokes(c);
++    if (++c->frame == 0)
++        c->frame = 1;
++    c->frame_patience = (int64_t)atomic_load(&studio2_cart_patience_us) * 1500;
++    /* only this thread swaps, and the worker never writes the live plan */
++    const s2map_plan_t *live = &c->load.plan[c->load.live];
++    const bool config = live->crc == s_config_crc;
++    atomic_store(&s_crc, config ? 0 : live->crc);
++    atomic_store(&s_kind, config ? STUDIO2_CART_CONFIG : live->claim ? STUDIO2_CART_APP : STUDIO2_CART_GAME);
+ }
+ 
+ /*-------------------------------------------------
+@@ -741,6 +889,18 @@ studio2_cart_t *studio2_cart_create(void)
+     }
+     pthread_mutex_init(&c->qlock, NULL);
+     pthread_cond_init(&c->qcv, NULL);
++    {
++        pthread_condattr_t mono;
++        pthread_condattr_init(&mono);
++        pthread_condattr_setclock(&mono, CLOCK_MONOTONIC);
++        pthread_cond_init(&c->idlecv, &mono);
++        pthread_condattr_destroy(&mono);
++    }
++    {
++        s2map_plan_t plan;
++        if (s2map_plan(_configrom, FUJI_CONFIGROM_SIZE, false, &plan) == S2MAP_OK)
++            s_config_crc = plan.crc;
++    }
+     pthread_mutex_init(&c->pklock, NULL);
+     pthread_mutex_init(&c->loadlock, NULL);
+     pthread_mutex_init(&c->textlock, NULL);
+@@ -757,6 +917,7 @@ void studio2_cart_destroy(studio2_cart_t *c)
+     studio2_cart_power_off(c);
+     pthread_mutex_destroy(&c->qlock);
+     pthread_cond_destroy(&c->qcv);
++    pthread_cond_destroy(&c->idlecv);
+     pthread_mutex_destroy(&c->pklock);
+     pthread_mutex_destroy(&c->loadlock);
+     pthread_mutex_destroy(&c->textlock);
+@@ -880,12 +1041,15 @@ int studio2_cart_power_on(studio2_cart_t *c, const uint8_t *image, uint32_t len,
+     if (c->mailbox_mode)
+     {
+         fujimail_init(c->debug ? &debug_port : &quiet_port);
+-        if (!c->link_off)
++        c->want_link = !c->link_off;
++        if (c->want_link && !c->async)
+             fujitcp_init(c->have_boip ? c->boip : NULL);
+         fujimail_paint();
+         publish_link(c);
++        fujitcp_set_idle(c->async ? c_idle : NULL);
+         worker_start(c);
+-        fujitcp_set_idle(c->worker_running ? c_idle : NULL);
++        if (!c->worker_running)
++            fujitcp_set_idle(NULL);
+     }
+     else
+     {
+@@ -901,6 +1065,8 @@ void studio2_cart_power_off(studio2_cart_t *c)
+     worker_stop(c);
+     fujitcp_set_idle(NULL);
+     fujitcp_close();
++    atomic_store(&s_crc, 0);
++    atomic_store(&s_kind, STUDIO2_CART_CONFIG);
+     c->powered = false;
+ }
+ 
+diff --git a/core/studio2/fujinet_cart.h b/core/studio2/fujinet_cart.h
+--- a/core/studio2/fujinet_cart.h
++++ b/core/studio2/fujinet_cart.h
+@@ -85,9 +85,20 @@ int studio2_cart_peek(studio2_cart_t *c, uint16_t a, uint8_t *out);
+ int studio2_cart_poke(studio2_cart_t *c, uint16_t a, uint8_t d);
+ 
+ /* Bring what the mailbox worker published into the arena (also done on
+- * every read); the host calls it once a frame. */
++ * every read); the host calls it once a frame, on the machine's thread. */
+ void studio2_cart_frame(studio2_cart_t *c);
+ 
++/* Any thread, no lock: whether the cartridge is connected to a FujiNet, the
++ * running image's CRC-32 however it was booted (0 for CONFIG), and what kind
++ * of image it is. */
++enum { STUDIO2_CART_CONFIG = 0, STUDIO2_CART_GAME, STUDIO2_CART_APP };
++bool studio2_cart_link(void);
++uint32_t studio2_cart_crc(void);
++int studio2_cart_kind(void);
++/* Since the last call: replies the console waited for, and how many of them it
++ * saw only in a later frame than it asked in. Any thread. */
++void studio2_cart_timing(unsigned *served, unsigned *late);
++
+ /* ---- status, for the session and the debugger ---- */
+ typedef struct {
+     bool powered;
+diff --git a/core/studio2/fujitcp_host.c b/core/studio2/fujitcp_host.c
+--- a/core/studio2/fujitcp_host.c
++++ b/core/studio2/fujitcp_host.c
+@@ -34,9 +34,11 @@ typedef SOCKET sock_t;
+ #define SHUT_BOTH SD_BOTH
+ #else
+ #include <errno.h>
++#include <fcntl.h>
+ #include <netdb.h>
+ #include <netinet/in.h>
+ #include <netinet/tcp.h>
++#include <poll.h>
+ #include <sys/socket.h>
+ #include <sys/time.h>
+ #include <unistd.h>
+@@ -111,6 +113,57 @@ bool fujitcp_active(void)
+     return atomic_load(&fd) != BAD_SOCK;
+ }
+ 
++void fujitcp_drop_if_gone(void)
++{
++#ifndef _WIN32
++    const sock_t s = atomic_load(&fd);
++    char probe;
++    ssize_t r;
++
++    if (s == BAD_SOCK)
++        return;
++    r = recv(s, &probe, 1, MSG_PEEK | MSG_DONTWAIT);
++    if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR))
++        fujitcp_close();
++#endif
++}
++
++static void (*idle_fn)(void);
++
++/* An address nobody answers at would hold connect() for minutes. */
++#define CONNECT_MS 3000
++static atomic_bool aborted;
++
++void fujitcp_ready(void)
++{
++    atomic_store(&aborted, false);
++}
++
++static int connect_soon(sock_t s, const struct sockaddr *to, socklen_t tolen)
++{
++    const int flags = fcntl(s, F_GETFL, 0);
++    int err = 0;
++    socklen_t errlen = sizeof err;
++
++    fcntl(s, F_SETFL, flags | O_NONBLOCK);
++    if (connect(s, to, tolen) != 0) {
++        struct pollfd pfd = { s, POLLOUT, 0 };
++        int waited = 0;
++        if (errno != EINPROGRESS)
++            return -1;
++        while (poll(&pfd, 1, 10) <= 0) {
++            if ((waited += 10) >= CONNECT_MS || atomic_load(&aborted))
++                return -1;
++            if (idle_fn)
++                idle_fn();              /* what is drawn meanwhile shows */
++        }
++        if (getsockopt(s, SOL_SOCKET, SO_ERROR, &err, &errlen) != 0 || err != 0)
++            return -1;
++    }
++    fcntl(s, F_SETFL, flags);
++    return 0;
++}
++
+ int fujitcp_init(const char *hostport)
+ {
+     char host[256], *colon;
+@@ -162,7 +215,7 @@ int fujitcp_init(const char *hostport)
+         s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+         if (s == BAD_SOCK)
+             continue;
+-        if (connect(s, ai->ai_addr, (int)ai->ai_addrlen) == 0)
++        if (connect_soon(s, ai->ai_addr, ai->ai_addrlen) == 0)
+             break;
+         sock_close(s);
+         s = BAD_SOCK;
+@@ -190,14 +243,13 @@ void fujitcp_abort(void)
+     /* shutdown, not close: a select()/recv() blocked on the socket in
+      * another thread wakes up (readable, EOF) and that thread closes it */
+     sock_t s = atomic_load(&fd);
++    atomic_store(&aborted, true);
+     if (s != BAD_SOCK)
+         shutdown(s, SHUT_BOTH);
+ }
+ 
+ /* Called every ~2 ms while a reply is awaited (the cart draws meanwhile, as
+  * core0 does in fujibus_usb.c's pump); NULL when nothing needs it. */
+-static void (*idle_fn)(void);
+-
+ void fujitcp_set_idle(void (*fn)(void))
+ {
+     idle_fn = fn;
+diff --git a/core/studio2/fujitcp_host.h b/core/studio2/fujitcp_host.h
+--- a/core/studio2/fujitcp_host.h
++++ b/core/studio2/fujitcp_host.h
+@@ -31,4 +31,12 @@ void fujitcp_set_trace(fujitcp_trace_fn fn, void *user);
+ }
+ #endif
+ 
++/* fujitcp_abort also cuts a connect short, and every one after it until this. */
++void fujitcp_ready(void);
++
++/* On the transport's thread: closes the socket when FujiNet has gone (its web
++ * page can restart it), so that the next request connects again rather than
++ * fail. */
++void fujitcp_drop_if_gone(void);
++
+ #endif /* FUJITCP_HOST_H */
