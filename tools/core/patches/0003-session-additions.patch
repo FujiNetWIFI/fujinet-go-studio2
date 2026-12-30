@@ -10,7 +10,7 @@ diff --git a/core/include/studio2session.h b/core/include/studio2session.h
 + * CRC-32, 0 for CONFIG; whether it is CONFIG (0), a game (1) or a FujiNet app
 + * (2); whether the cartridge is connected to a FujiNet; the exact frame rate,
 + * 0 while stopped; and the replies the console waited for since the last call,
-+ * with how many of them it saw only in a later frame. */
++ * with how many of them took more than 4 ms. */
 +uint32_t studio2session_cart_crc(const studio2session *s);
 +int      studio2session_cart_kind(const studio2session *s);
 +int      studio2session_fujinet_link(const studio2session *s);
